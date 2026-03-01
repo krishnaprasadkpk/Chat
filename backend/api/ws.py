@@ -5,6 +5,10 @@ from utils.jsonio import send_json_safe
 
 from services.rooms import rooms, register_ws, unregister_ws, get_users_in_room, iter_room, ensure_room, history, MAX_HISTORY
 import secrets
+from api.auth import decode_token_username
+from db import get_session
+import crud
+from db import AsyncSessionLocal
 
 
 import json
@@ -16,7 +20,7 @@ def new_id() -> str:
 
 
 @router.websocket("/ws/chat/{room_id}")
-async def websocket_endpoint(websocket: WebSocket, room_id: str, username: str = "Anonymous"):
+async def websocket_endpoint(websocket: WebSocket, room_id: str, token: str | None = None):
     """
     Connect to a room:
       ws://HOST/ws/chat/<ROOM_ID>?username=kp
@@ -24,6 +28,17 @@ async def websocket_endpoint(websocket: WebSocket, room_id: str, username: str =
     Messages are expected to be JSON strings with at least {"type": "message", "text": "..."}
     """
     room_id = room_id.upper()
+    username = decode_token_username(token)
+    if not username:
+        await websocket.close(code=1008)
+        return
+    async with AsyncSessionLocal() as session:
+        user = await crud.get_user_by_username(session, username)
+        if not user:
+            await websocket.close(code=1008)
+            return
+        user_id = user.id
+        username = user.username
     await websocket.accept()
     #register websocket in room set
     ensure_room(room_id)
@@ -35,8 +50,17 @@ async def websocket_endpoint(websocket: WebSocket, room_id: str, username: str =
         "users": current_users
     })
 
-    for msg in history.get(room_id, []):
-        await send_json_safe(websocket, msg)
+    # Load message history from database
+    async with AsyncSessionLocal() as session:
+        db_messages = await crud.get_messages_by_room_code(session, room_id)
+        for msg in db_messages:
+            await send_json_safe(websocket, {
+                "type": "message",
+                "id": str(msg.id),
+                "username": msg.username,
+                "text": msg.text,
+                "ts": msg.created_at.isoformat()
+            })
     # notify others in the room that a user joined
     join_payload = {"type": "system", "event":"joined", "username": username, "ts": datetime.now(UTC).isoformat()}
     # broadcast join to everyone in room except the joiner
@@ -69,8 +93,11 @@ async def websocket_endpoint(websocket: WebSocket, room_id: str, username: str =
 
                 history.setdefault(room_id, [])
                 history[room_id].append(payload)
-
                 history[room_id] = history[room_id][-MAX_HISTORY:]
+                
+                # Save message to database
+                async with AsyncSessionLocal() as session:
+                    await crud.create_message(session, room_id, user_id, username, obj.get("text"))
                 #broadcast ro all sockets in the room
                 async for ws in iter_room(room_id):
                     await send_json_safe(ws, payload)
